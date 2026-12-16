@@ -111,7 +111,7 @@ def send_email(pdf_bytes, recipient_email):
 
 
 def main():
-    recipient_email = "jt@lokoyacap.com"
+    recipient_email = "jt@hiddenitecap.com"
 
     print(f"DRAMeXchange scraper — {datetime.now().strftime('%Y-%m-%d')}")
     screenshot_bytes = capture_screenshot()
