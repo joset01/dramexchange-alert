@@ -1,12 +1,13 @@
 """
 DRAMeXchange Daily Alert
 Screenshots the DRAM Spot Price, Module Spot Price, and Flash Spot Price tables,
-emails as a PDF every day at 5 AM EST.
+emails as a PDF every day at ~6 AM ET.
 """
 
 import io
 import os
 import smtplib
+import time
 from datetime import datetime
 from email import encoders
 from email.mime.base import MIMEBase
@@ -102,10 +103,22 @@ def send_email(pdf_bytes, recipient_email):
     )
     msg.attach(attachment)
 
-    with smtplib.SMTP("smtp.gmail.com", 587) as server:
-        server.starttls()
-        server.login(sender_email, app_password)
-        server.sendmail(sender_email, recipient_email, msg.as_string())
+    # Gmail sometimes drops the connection during login (SMTPServerDisconnected),
+    # so retry a few times with backoff before giving up.
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=60) as server:
+                server.starttls()
+                server.login(sender_email, app_password)
+                server.sendmail(sender_email, recipient_email, msg.as_string())
+            break
+        except (smtplib.SMTPException, OSError) as e:
+            if attempt == attempts:
+                raise
+            wait = 15 * 2 ** (attempt - 1)
+            print(f"Send attempt {attempt} failed ({type(e).__name__}: {e}); retrying in {wait}s...")
+            time.sleep(wait)
 
     print(f"Email sent to {recipient_email}")
 
