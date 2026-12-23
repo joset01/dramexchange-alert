@@ -33,4 +33,9 @@ with sync_playwright() as p:
     open("probe-out/page.html", "w").write(page.content())
     page.screenshot(path="probe-out/viewport.png")
     page.screenshot(path="probe-out/full.png", full_page=True)
+    jpg = page.screenshot(type="jpeg", quality=55)
     b.close()
+import base64
+print("DOMSTART"); print(open("probe-out/dom.json").read()); print("DOMEND")
+e = base64.b64encode(jpg).decode()
+for i in range(0, len(e), 4000): print("JPG:" + e[i:i+4000])
