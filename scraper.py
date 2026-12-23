@@ -6,6 +6,7 @@ emails as a PDF every day at ~6 AM ET.
 
 import io
 import os
+import re
 import smtplib
 import time
 from datetime import datetime
@@ -16,52 +17,65 @@ from email.mime.text import MIMEText
 
 import img2pdf
 from PIL import Image
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import expect, sync_playwright
+
+SEND_RETRY_SECONDS = 600
+
+SECTIONS = ["DRAM Spot Price", "Module Spot Price", "Flash Spot Price"]
+PRICE = re.compile(r"\d+\.\d{2}")
 
 
-def capture_screenshot():
-    """Capture the three spot price tables from DRAMeXchange."""
+def find_section(page, title):
+    """Return the visible price block with this title.
+
+    The titles also appear as hidden links in the navigation menu, so match only
+    the title cell of a price table.
+    """
+    return page.locator("div.left_tab").filter(
+        has=page.locator("td.title_left", has_text=title)
+    ).filter(visible=True).first
+
+
+def capture_tables(page):
+    print("Loading DRAMeXchange page...")
+    page.goto("https://www.dramexchange.com/", wait_until="domcontentloaded", timeout=60000)
+
+    # Prices are loaded by AJAX after the page itself.
+    sections = [find_section(page, title) for title in SECTIONS]
+    for section in sections:
+        expect(section).to_contain_text(PRICE, timeout=30000)
+    page.wait_for_timeout(3000)
+
+    boxes = [section.bounding_box() for section in sections]
+    left = min(b["x"] for b in boxes) - 10
+    top = min(b["y"] for b in boxes) - 10
+    right = max(b["x"] + b["width"] for b in boxes) + 10
+    bottom = max(b["y"] + b["height"] for b in boxes) + 10
+    clip = {"x": left, "y": top, "width": right - left, "height": bottom - top}
+    screenshot_bytes = page.screenshot(clip=clip, full_page=True)
+    print(f"Screenshot captured ({int(clip['width'])}x{int(clip['height'])}px).")
+    return screenshot_bytes
+
+
+def capture_screenshot(attempts=3):
+    """Capture the three spot price tables, or raise if they can't be found."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1280, "height": 1800})
-
-        print("Loading DRAMeXchange page...")
-        page.goto("https://www.dramexchange.com/", wait_until="domcontentloaded", timeout=60000)
-
-        # Wait for AJAX-loaded price tables to populate
-        page.wait_for_timeout(6000)
-
-        screenshot_bytes = None
         try:
-            # Find the top of the DRAM Spot Price section
-            dram_heading = page.locator("text=DRAM Spot Price").first
-            dram_heading.wait_for(timeout=10000)
-            top_box = dram_heading.bounding_box()
-
-            # Find the bottom of the Flash Spot Price section by locating its heading
-            # then adding enough height to include all its rows
-            flash_heading = page.locator("text=Flash Spot Price").first
-            flash_heading.wait_for(timeout=10000)
-            flash_box = flash_heading.bounding_box()
-
-            # Flash table has ~5 rows; add 300px below the heading to capture them all
-            bottom = flash_box["y"] + 300
-
-            clip = {
-                "x": max(0, top_box["x"] - 10),
-                "y": max(0, top_box["y"] - 10),
-                "width": 600,
-                "height": bottom - top_box["y"] + 20,
-            }
-            screenshot_bytes = page.screenshot(clip=clip)
-            print(f"Screenshot captured (height: {int(clip['height'])}px).")
-        except Exception as e:
-            print(f"Element-based capture failed, falling back to viewport: {e}")
-            screenshot_bytes = page.screenshot()
-
-        browser.close()
-
-    return screenshot_bytes
+            for attempt in range(1, attempts + 1):
+                page = browser.new_page(viewport={"width": 1280, "height": 1800})
+                try:
+                    return capture_tables(page)
+                except (PlaywrightError, AssertionError) as e:
+                    if attempt == attempts:
+                        raise RuntimeError("Price tables not found on DRAMeXchange; no email sent.") from e
+                    print(f"Capture attempt {attempt} failed ({e}); retrying...")
+                    time.sleep(10)
+                finally:
+                    page.close()
+        finally:
+            browser.close()
 
 
 def convert_to_pdf(screenshot_bytes):
@@ -71,6 +85,42 @@ def convert_to_pdf(screenshot_bytes):
     img.save(img_bytes, format="PNG")
     img_bytes.seek(0)
     return img2pdf.convert(img_bytes.read())
+
+
+def deliver(sender_email, app_password, recipient_email, msg):
+    """Send via Gmail, retrying for up to SEND_RETRY_SECONDS.
+
+    Gmail intermittently drops the connection during login, sometimes for more
+    than a minute, so keep trying and alternate between its two SMTP ports.
+    """
+    deadline = time.monotonic() + SEND_RETRY_SECONDS
+    attempt = 0
+    while True:
+        port = (587, 465)[attempt % 2]
+        attempt += 1
+        sent = False
+        try:
+            if port == 465:
+                server = smtplib.SMTP_SSL("smtp.gmail.com", port, timeout=30)
+            else:
+                server = smtplib.SMTP("smtp.gmail.com", port, timeout=30)
+            with server:
+                if port == 587:
+                    server.starttls()
+                server.login(sender_email, app_password)
+                server.sendmail(sender_email, recipient_email, msg.as_string())
+                sent = True
+        except (smtplib.SMTPException, OSError) as e:
+            if not sent:
+                bad_login = isinstance(e, smtplib.SMTPAuthenticationError) and e.smtp_code >= 500
+                wait = min(10 * 2 ** (attempt - 1), 60)
+                if bad_login or time.monotonic() + wait > deadline:
+                    raise
+                print(f"Send attempt {attempt} (port {port}) failed ({type(e).__name__}: {e}); retrying in {wait}s...")
+                time.sleep(wait)
+                continue
+        print(f"Email sent to {recipient_email} (attempt {attempt}, port {port})")
+        return
 
 
 def send_email(pdf_bytes, recipient_email):
@@ -103,24 +153,7 @@ def send_email(pdf_bytes, recipient_email):
     )
     msg.attach(attachment)
 
-    # Gmail sometimes drops the connection during login (SMTPServerDisconnected),
-    # so retry a few times with backoff before giving up.
-    attempts = 4
-    for attempt in range(1, attempts + 1):
-        try:
-            with smtplib.SMTP("smtp.gmail.com", 587, timeout=60) as server:
-                server.starttls()
-                server.login(sender_email, app_password)
-                server.sendmail(sender_email, recipient_email, msg.as_string())
-            break
-        except (smtplib.SMTPException, OSError) as e:
-            if attempt == attempts:
-                raise
-            wait = 15 * 2 ** (attempt - 1)
-            print(f"Send attempt {attempt} failed ({type(e).__name__}: {e}); retrying in {wait}s...")
-            time.sleep(wait)
-
-    print(f"Email sent to {recipient_email}")
+    deliver(sender_email, app_password, recipient_email, msg)
 
 
 def main():
